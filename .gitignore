@@ -1,0 +1,9 @@
+# Ignorar archivos de entorno que contienen secretos
+.env
+
+# Ignorar el entorno virtual de Python
+venv/
+
+# Ignorar cachés de Python
+__pycache__/
+*.pyc
