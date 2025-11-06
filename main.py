@@ -74,6 +74,7 @@ if __name__ == "__main__":
             
             if final_response_content:
                 print(f"\n🤖 Ingeniero Senior: {final_response_content}\n")
+                messages_history.append(AIMessage(content=final_response_content))
             else:
                 print("\n🤖 Ingeniero Senior: (El agente terminó su trabajo sin una respuesta final.)\n")
 
