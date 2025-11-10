@@ -6,6 +6,10 @@ from bs4 import BeautifulSoup
 from langchain_tavily import TavilySearch
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
+from typing import List, Dict, Any
+
+from providers import base  # noqa: F401
+from providers import digikey_api, mouser_api, wurth_api
 
 # We started loading environment variables from a .env file
 load_dotenv()
@@ -43,11 +47,15 @@ def search_component(query_tecnico: str):
     print("Executing Search Component Tool, please wait...")
     print(f"Query received: {query_tecnico}")
 
-    optimized_query = f"{query_tecnico} site:digi-key.com OR site:mouser.com"
+    optimized_query = query_tecnico
     print(f"Optimized Query for Tavily: {optimized_query}")
 
-    # STEP 2. Creating the search tool
-    search_tool = TavilySearch(max_results=5)
+    # STEP 2. Creating the search tool (limitamos dominios a Digi-Key y Mouser)
+    search_tool = TavilySearch(
+        max_results=5,
+        search_depth="advanced",
+        include_domains=["digikey.com", "www.digikey.com", "digi-key.com", "mouser.com", "www.mouser.com"],
+    )
     
     # STEP 3. We execute the search
     try:
@@ -59,6 +67,112 @@ def search_component(query_tecnico: str):
         return results
     except Exception as e:
         return f"An error occurred with the search tool"
+
+
+# Nuevas herramientas específicas por distribuidor (búsqueda web con Tavily)
+@tool(args_schema=BuscadorComponentesArgs)
+def search_digikey(query_tecnico: str):
+    """
+    Busca componentes exclusivamente en DigiKey (búsqueda web).
+    """
+    print("Executing DigiKey Search Tool (web)...")
+    print(f"Query received: {query_tecnico}")
+    optimized_query = query_tecnico
+    print(f"Optimized Query for Tavily (DigiKey): {optimized_query}")
+
+    search_tool = TavilySearch(
+        max_results=5,
+        search_depth="advanced",
+        include_domains=["digikey.com", "www.digikey.com", "digi-key.com"],
+    )
+    try:
+        results = search_tool.invoke(optimized_query)
+        if not results:
+            return "No se encontraron resultados en DigiKey para el query especificado."
+        return results
+    except Exception as e:
+        return f"Ocurrió un error al buscar en DigiKey"
+
+
+@tool(args_schema=BuscadorComponentesArgs)
+def search_mouser(query_tecnico: str):
+    """
+    Busca componentes exclusivamente en Mouser (búsqueda web).
+    """
+    print("Executing Mouser Search Tool (web)...")
+    print(f"Query received: {query_tecnico}")
+    optimized_query = query_tecnico
+    print(f"Optimized Query for Tavily (Mouser): {optimized_query}")
+
+    search_tool = TavilySearch(
+        max_results=5,
+        search_depth="advanced",
+        include_domains=["mouser.com", "www.mouser.com"],
+    )
+    try:
+        results = search_tool.invoke(optimized_query)
+        if not results:
+            return "No se encontraron resultados en Mouser para el query especificado."
+        return results
+    except Exception as e:
+        return f"Ocurrió un error al buscar en Mouser"
+
+
+@tool(args_schema=BuscadorComponentesArgs)
+def search_wurth(query_tecnico: str):
+    """
+    Busca componentes exclusivamente en Würth Elektronik (búsqueda web).
+    """
+    print("Executing Würth Elektronik Search Tool (web)...")
+    print(f"Query received: {query_tecnico}")
+    optimized_query = query_tecnico
+    print(f"Optimized Query for Tavily (Würth): {optimized_query}")
+
+    search_tool = TavilySearch(
+        max_results=5,
+        search_depth="advanced",
+        include_domains=["we-online.com", "www.we-online.com", "wurth-elektronik.com", "www.wurth-elektronik.com"],
+    )
+    try:
+        results = search_tool.invoke(optimized_query)
+        if not results:
+            return "No se encontraron resultados en Würth Elektronik para el query especificado."
+        return results
+    except Exception as e:
+        return f"Ocurrió un error al buscar en Würth Elektronik"
+
+
+# Herramientas basadas en API oficiales (stubs con validación de credenciales)
+@tool(args_schema=BuscadorComponentesArgs)
+def search_digikey_api(query_tecnico: str) -> List[Dict[str, Any]]:
+    """
+    Busca usando la API oficial de Digi-Key (requiere OAuth2).
+    Variables esperadas en .env: DIGIKEY_CLIENT_ID, DIGIKEY_CLIENT_SECRET.
+    Devuelve resultados normalizados cuando esté implementado; por ahora devuelve placeholder si faltan credenciales.
+    """
+    print("Executing Digi-Key API Search Tool...")
+    return digikey_api.search_by_keyword(query_tecnico, limit=5)
+
+
+@tool(args_schema=BuscadorComponentesArgs)
+def search_mouser_api(query_tecnico: str) -> List[Dict[str, Any]]:
+    """
+    Busca usando la API oficial de Mouser.
+    Variable esperada en .env: MOUSER_API_KEY.
+    Devuelve resultados normalizados cuando esté implementado; por ahora devuelve placeholder si faltan credenciales.
+    """
+    print("Executing Mouser API Search Tool...")
+    return mouser_api.search_by_keyword(query_tecnico, limit=5)
+
+
+@tool(args_schema=BuscadorComponentesArgs)
+def search_wurth_api(query_tecnico: str) -> List[Dict[str, Any]]:
+    """
+    Placeholder de búsqueda vía API de Würth Elektronik.
+    Actualmente no hay API pública documentada; devuelve placeholder.
+    """
+    print("Executing Würth API Search Tool...")
+    return wurth_api.search_by_keyword(query_tecnico, limit=5)
 
 
 # The second tool we are going to use is the PDF Extraction
@@ -128,4 +242,10 @@ def extract_datasheet_pdf(product_url: str) -> str:
         return f"An error occurred when trying to extract the datasheet: {e}"
     
 # Tool list
-tool_list = [search_component, extract_datasheet_pdf]
+tool_list = [
+    search_component,
+    search_digikey_api,
+    search_mouser_api,
+    search_wurth_api,
+    extract_datasheet_pdf,
+]
