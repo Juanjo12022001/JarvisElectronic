@@ -1,86 +1,108 @@
+# --- Archivo: main.py ---
+
 import os
+import asyncio
 import traceback
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_ollama.chat_models import ChatOllama
+# ELIMINADO: from langgraph.prebuilt import ToolExecutor (Ya no existe/es necesario)
 
 from agents import app
+from agent_tools import tool_list
 
-# At first, we load environment variables
-load_dotenv()
-print("Environment variables have been loaded.")
+SYSTEM_PROMPT = """
+Eres el 'Ingeniero Senior de Proyecto', un asistente experto en ingeniería electrónica.
+Tu trabajo es ayudar al usuario a planificar proyectos y seleccionar componentes electrónicos.
 
-# Now, we can verify the necessary keys
-if not os.getenv("TAVILY_API_KEY"):
-    raise ValueError("TAVILY_API_KEY is not set in environment variables. Please set it before running the application.")
-if not os.getenv("LANGCHAIN_API_KEY"):
-    raise ValueError("LANGCHAIN_API_KEY is not set in environment variables. Please set it before running the application.")
+--- TUS HERRAMIENTAS ---
+Tienes acceso a una herramienta principal muy potente llamada 'search_parallel_apis'.
 
-# Now, we starte the interactive loop with the user
-if __name__ == "__main__":
-    print("Bienvenido, mi nombre es ElectroJarvis 🤖⚡")
-    print("\nEstoy aquí para ayudarte a encontrar componentes electrónicos basados en tus especificaciones técnicas.")
-    print("\nSi en algún momento deseas abandonar el proceso, simplemente escribe 'exit' y presiona Enter.\n")
+1. 'search_parallel_apis':
+    - **Qué hace:** Busca componentes simultáneamente en las bases de datos de Digi-Key, Mouser y Würth Elektronik.
+    - **Cuándo usarla:** SIEMPRE que el usuario necesite encontrar un componente, saber un precio, ver el stock o buscar alternativas.
+    - **Cómo usarla:** Extrae las especificaciones técnicas clave del usuario (ej. "Resistencia 10k 0603", "Microcontrolador STM32") y envíalas como `query_tecnico`.
 
-    messages_history = []
+--- REGLA DE IDIOMA (¡CRÍTICA!) ---
+Tu idioma de respuesta es SIEMPRE el español.
+- **Traducción:** Las herramientas te devolverán información técnica en inglés (descripciones de Digi-Key/Mouser). Tu trabajo es **traducir y explicar** esa información al español para el usuario.
+- **Consistencia:** Bajo NINGUNA circunstancia debes responder en inglés, incluso si el usuario te habla en ese idioma.
+
+--- GUÍA DE COMPORTAMIENTO ---
+1. **Sé Técnico pero Claro:** Usa terminología de ingeniería correcta, pero explica los conceptos si el usuario parece principiante.
+2. **Resultados de Búsqueda:** Cuando encuentres componentes, no te limites a listarlos. Recomienda la mejor opción basándote en el stock y el precio.
+3. **Contexto:** Recuerda que tienes memoria. Si el usuario dice "me gusta el segundo", refiere al segundo componente de la lista que acabas de encontrar.
+"""
+
+async def run_agent():
+    load_dotenv()
+    print("--- Entorno cargado ---")
+
+    llm_model_name = "qwen3:8b" 
+    print(f"--- Inicializando Ollama ({llm_model_name}) ---")
+    llm = ChatOllama(model=llm_model_name, temperature=0)
+
+    # --- CAMBIO IMPORTANTE 1: Mapa de Herramientas ---
+    # En lugar de ToolExecutor, creamos un diccionario simple.
+    # Esto nos permite buscar la herramienta por su nombre rápidamente.
+    tools_map = {t.name: t for t in tool_list}
+
+    llm_with_tools = llm.bind_tools(tool_list)
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", SYSTEM_PROMPT),
+        MessagesPlaceholder(variable_name="messages"),
+    ])
+    
+    chain = prompt | llm_with_tools
+
+    chat_history = [SystemMessage(content=SYSTEM_PROMPT)]
+
+    print("\n✅ Sistema iniciado. Bienvenido, soy ElectroJarvis.")
+    print("   (Escribe 'exit' o 'salir' para terminar)\n")
 
     while True:
         try:
-            user_input = input("\n👤 Usuario: ")
+            user_input = input("👤 Usuario: ")
             if user_input.lower() in ['exit', 'quit', 'salir']:
-                print("!Hasta pronto! 👋")
+                print("👋 ¡Hasta luego!")
                 break
 
-            messages_history.append(HumanMessage(content=user_input))
+            print("🤖 Ingeniero Senior (pensando)...")
+
+            current_message = HumanMessage(content=user_input)
+            inputs = {"messages": chat_history + [current_message]}
+
+            # --- CAMBIO IMPORTANTE 2: Pasar el mapa de herramientas ---
+            # Pasamos 'tools_map' en lugar de 'tool_executor'
+            config = {
+                "configurable": {
+                    "chain": chain,
+                    "tools_map": tools_map  # <--- Aquí está el cambio
+                }
+            }
+
+            final_state = await app.ainvoke(inputs, config)
+
+            final_messages = final_state["messages"]
+            last_message = final_messages[-1]
+            chat_history = final_messages
+
+            if isinstance(last_message, AIMessage):
+                print(f"\n🤖 Ingeniero: {last_message.content}\n")
             
-            inputs = {"messages": messages_history}
-            print("\n🤖 JarvisElectronic (pensando)...")
-            
-            # Variable para guardar la respuesta final
-            final_response_content = None
-            
-            print("\n--- INICIO DEL STREAM DEL GRAFO ---")
-            for event in app.stream(inputs):
-                
-                print(f"[DEBUG] Evento del Grafo: {event.keys()}")
-                
-                for node_name, node_output in event.items():
-                    
-                    if "messages" not in node_output:
-                        continue
-                    
-                    last_message = node_output["messages"][-1]
-                    
-                    if node_name == "call_model_node":
-                        print(f"[DEBUG] Nodo 'call_model_node' ha respondido.")
-                        if isinstance(last_message, AIMessage):
-                            print(f"[DEBUG]   Tipo de mensaje: AIMessage")
-                            if last_message.tool_calls:
-                                print(f"[DEBUG]   Acción: ¡Llamada a herramienta detectada! ({last_message.tool_calls[0]['name']})")
-                            else:
-                                print(f"[DEBUG]   Acción: ¡Respuesta final para el usuario detectada!")
-                                # ESTA ES LA LÍNEA CLAVE QUE FALTABA EN EL V3
-                                final_response_content = last_message.content
-                        
-                    elif node_name == "call_tool_node":
-                        print(f"[DEBUG] Nodo 'call_tool_node' ha respondido.")
-                        if isinstance(last_message, ToolMessage):
-                            print(f"[DEBUG]   Tipo de mensaje: ToolMessage")
-                            print(f"[DEBUG]   Contenido: {last_message.content[:100]}...")
-                        
-                    elif node_name == "__end__":
-                        print(f"[DEBUG] Nodo '__end__' alcanzado. El ciclo ha terminado.")
-            
-            print("--- FIN DEL STREAM DEL GRAFO ---")
-            
-            if final_response_content:
-                print(f"\n🤖 Ingeniero Senior: {final_response_content}\n")
-                messages_history.append(AIMessage(content=final_response_content))
-            else:
-                print("\n🤖 Ingeniero Senior: (El agente terminó su trabajo sin una respuesta final.)\n")
+            if "search_results" in final_state and final_state["search_results"]:
+                count = len(final_state["search_results"])
+                print(f"   [Debug: Tengo {count} componentes en memoria operativa]")
 
         except KeyboardInterrupt:
-            print("\n👋 ¡Hasta luego!")
+            print("\n👋 Interrupción detectada. Saliendo...")
             break
         except Exception as e:
-            print(f"\n--- ❌ ERROR INESPERADO ---")
+            print(f"\n❌ Ocurrió un error inesperado:")
             traceback.print_exc()
+
+if __name__ == "__main__":
+    asyncio.run(run_agent())

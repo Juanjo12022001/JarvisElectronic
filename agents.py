@@ -1,153 +1,170 @@
 import operator
-from typing import TypedDict, Annotated, Sequence
+import asyncio
+from typing import TypedDict, Sequence, Annotated, List, Dict, Any, Optional
 
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.messages import BaseMessage, AIMessage, ToolMessage
-from langchain_ollama.chat_models import ChatOllama
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, BaseMessage, SystemMessage
 from langgraph.graph import StateGraph, END
+from langsmith import traceable
 
-from agent_tools import tool_list
+@traceable
+def manage_smart_history(
+        existing_messages: Sequence[BaseMessage],
+        new_messages: Sequence[BaseMessage]
+) -> List[BaseMessage]:
+    """
+    Gestiona historial de forma inteligente:
+     1. Mantiene siempre el mensaje del sistema
+     2. Mantiene las conversaciones más recientes (mantener contexto actual)
+     3. Mantiene las conclusiones (respuestas finales de IA) de conversaciones antiguas
+     4. Descarta los mensajes antiguos irrelevantes (peticiones de herramientras, resultados de herramientas)
+    
+     """
+    
+    MESSAGES_TO_KEEP = 6
 
-# At first, we define the brain (Senior Engineer)
-SYSTEM_PROMPT = """
-Eres el 'Ingeniero Senior de Proyecto', un asistente experto en ingeniería electrónica.
-Tu trabajo es ayudar al usuario a planificar proyectos y seleccionar componentes.
+    full_conversation = list(existing_messages) + list(new_messages)
 
---- REGLAS DE HERRAMIENTAS (¡MUY IMPORTANTE!) ---
-Tienes acceso a estas herramientas:
+    system_message = None
+    other_messages = []
+    for msg in full_conversation:
+        if isinstance(msg, SystemMessage):
+            system_message = msg
+        else:
+            other_messages.append(msg)
 
-1.  'search_component':
-    -   **Qué hace:** Búsqueda general (DigiKey y Mouser vía web).
-    -   **Cuándo usarla:** Cuando no importe el distribuidor o no haya credenciales API.
-    -   **Argumento:** `query_tecnico` (ej. "MOSFET N-CH 60V 30A TO-220").
+    # Separamos el contexto reciente
+    recent_messages = other_messages[-MESSAGES_TO_KEEP:]
 
-2.  'search_digikey':
-    -   **Qué hace:** Búsqueda exclusiva en DigiKey vía web.
-    -   **Cuándo usarla:** Cuando se pida específicamente DigiKey.
 
-3.  'search_mouser':
-    -   **Qué hace:** Búsqueda exclusiva en Mouser vía web.
-    -   **Cuándo usarla:** Cuando se pida específicamente Mouser.
+    # Analizamos mensajes antiguos para cazar las conclusiones
+    older_messages = other_messages[:-MESSAGES_TO_KEEP]
 
-4.  'search_wurth':
-    -   **Qué hace:** Búsqueda exclusiva en Würth Elektronik (WE Online) vía web.
-    -   **Cuándo usarla:** Cuando se pida específicamente Würth.
+    conclusiones = []
+    for msg in older_messages:
+        # Nos quedamos con las conclusiones
+        # Conclusión es una respuesta del asistente que no es una llamada a una herramienta
+        if isinstance(msg, AIMessage) and not msg.tool_calls:
+            conclusiones.append(msg)
 
-5.  'search_digikey_api' (si hay credenciales):
-    -   **Qué hace:** Búsqueda vía API oficial de Digi-Key (OAuth2).
-    -   **Cuándo usarla:** Preferir si hay credenciales en .env para datos más precisos.
+    # Construimos el historial que nos interesa
+    history = []
+    if system_message:
+        history.append(system_message)
 
-6.  'search_mouser_api' (si hay credenciales):
-    -   **Qué hace:** Búsqueda vía API oficial de Mouser.
-    -   **Cuándo usarla:** Preferir si hay clave en .env para datos más precisos.
+    history.extend(conclusiones)
+    history.extend(recent_messages)
 
-7.  'search_wurth_api' (placeholder):
-    -   **Qué hace:** Placeholder para una futura API de Würth.
+    return history
 
-8.  'extract_datasheet_pdf':
-    -   **Qué hace:** Extrae el enlace PDF de una página de producto específica.
-    -   **Cuándo usarla:** SÓLO si ya tienes una URL de producto (p. ej., de alguna búsqueda) y el usuario pide el datasheet.
-    -   **Argumento:** `product_url` (ej. "https://www.digikey.com/es/products/detail/...").
-
---- EJEMPLOS DE FLUJO ---
-
-**Ejemplo 1: Petición de Búsqueda (Tu Acción: usar 'search_component' o una específica)**
-Usuario: "Necesito un MOSFET con una tensión umbral menor de 5V."
-Tú: (Decides usar la herramienta de búsqueda. Extraes los términos.)
-    (Llamas a la herramienta: search_component(query_tecnico="MOSFET tensión umbral < 5V"))
-
-**Ejemplo 2: Consulta Vaga (Tu Acción: PREGUNTAR)**
-Usuario: "Búscame un MOSFET."
-Tú: (Decides que es vago, no tienes especificaciones para extraer.)
-    "¡Claro! Para encontrar el MOSFET adecuado, necesitaré algunas especificaciones clave. ¿Qué voltaje Vds, corriente Id y tipo de encapsulado estás buscando?"
-
-**Ejemplo 3: Petición de Datasheet (Tu Acción: usar 'extract_datasheet_pdf')**
-Usuario: "Genial, gracias. ¿Puedes conseguirme el datasheet de esa primera opción?"
-Tú: (El historial contiene la URL, ej. 'https://www.digikey.com/es/products/detail/INFINEON/IRF123').
-    (Llamas a la herramienta: extract_datasheet_pdf(product_url="https://www.digikey.com/es/products/detail/INFINEON/IRF123"))
-"""
-llm = ChatOllama(model = "qwen3:8b")
-
-# Now, we bind the tools that we are created in agent_tools.py to the agent
-llm_tools = llm.bind_tools(tool_list)
-
-# We proceed to create the prompt
-prompt = ChatPromptTemplate.from_messages([
-    ("system", SYSTEM_PROMPT),
-    MessagesPlaceholder(variable_name = "messages"),
-])
-
-chain = prompt | llm_tools
-
-# Now, we define de State and Graph's Nodes
 
 class AgentState(TypedDict):
-    messages: Annotated[Sequence[BaseMessage], operator.add]
+    messages: Annotated[Sequence[BaseMessage], manage_smart_history] # Historial del chat
+    search_results: Optional[List[Dict[str, Any]]]
+   
 
-# NODE 1: We call the model (Senior Engineer)
-def call_model(state:AgentState):
-    print(f"--- Calling Senior Engineer (LLM) ---")
-    response = chain.invoke({"messages": state['messages']})
-    return {"messages":[response]}
+# --------------------------------------------------------------------------------------------------
+# Nodos y Grafo
+# ---------------------------------------------------------------------------------------------------
 
-# NODE 2: We call the tools
-def call_tool(state:AgentState):
+@traceable(run_type = "llm")
+async def call_model(state:AgentState, config):
+    # Llamada asíncrona al LLM (cerebro) con el historial de mensajes actual.
+    print("--- [Grafo Asíncrono] Llamando al Modelo ---")
+
+    # Pasamos 'chain' a través de la configuración
+    chain = config["configurable"]["chain"]
+
+    # Hacemos uso de ainvoke para la llamada asíncrona
+    response = await chain.ainvoke({"messages": state['messages']})
+
+    return {"messages": [response]}
+
+@traceable
+async def call_tool(state:AgentState, config):
+    """
+    Ejecuta las herramientas manualmente buscando en el tools_map.
+    """
     last_message = state['messages'][-1]
 
-    if last_message.tool_calls:
-        print(f"--- Tool calling detected: {last_message.tool_calls[0]['name']}---")
-        tool_outputs = []
-        for tool_call in last_message.tool_calls:
-            tool_name = tool_call['name']
-            tool_args = tool_call['args']
-
-            # We search the tool's function in our imported line
-            tool_to_call = next(t for t in tool_list if t.name == tool_name)
-
-            # We execute the tool
-            observation = tool_to_call.invoke(tool_args)
-
-            tool_outputs.append(
-                ToolMessage(
-                    content = str(observation), 
-                    tool_call_id = tool_call['id'] 
-                )
-            )
+    if not last_message.tool_calls:
+        return {}
         
-        print(f"--- Tool(s) results obtained ---")
-        return {"messages": tool_outputs}
-    return{}
+    print(f"--- [Grafo Asíncrono] Llamada a herramientas detectada: {[tc['name'] for tc in last_message.tool_calls]} ---")
+    
+    # RECUPERAMOS EL MAPA (DICCIONARIO), NO UN EXECUTOR
+    tools_map = config["configurable"]["tools_map"]
+    
+    tasks = []
+    for tool_call in last_message.tool_calls:
+        tool_name = tool_call['name']
+        tool_args = tool_call['args']
+        
+        # LÓGICA MANUAL DE RUTEO:
+        if tool_name in tools_map:
+            # 1. Sacamos la herramienta específica del diccionario
+            selected_tool = tools_map[tool_name]
+            
+            # 2. Invocamos ESA herramienta específica
+            # Importante: Pasamos 'tool_args', no 'tool_call' completo
+            task = selected_tool.ainvoke(tool_args)
+            tasks.append(task)
+        else:
+            print(f"--- [Error] La herramienta '{tool_name}' no existe en el mapa ---")
+    
+    # Ejecutamos las tareas en paralelo si hay alguna
+    if tasks:
+        tool_outputs_objects = await asyncio.gather(*tasks)
+    else:
+        tool_outputs_objects = []
+    
+    tool_messages = []
+    latest_search_results = None 
+    
+    for tool_call, output_object in zip(last_message.tool_calls, tool_outputs_objects):
+        # Convertimos a string para el historial
+        tool_messages.append(
+            ToolMessage(content=str(output_object), tool_call_id=tool_call['id'])
+        )
+        
+        # Si es búsqueda, guardamos en estado estructurado
+        if tool_call['name'] == 'search_parallel_apis' and isinstance(output_object, list):
+            latest_search_results = output_object
+                
+    print(f"--- [Grafo Asíncrono] Herramientas ejecutadas ---")
+    
+    if latest_search_results:
+        return {"messages": tool_messages, "search_results": latest_search_results}
+    else:
+        return {"messages": tool_messages}
 
-# STEP 4: We define the conditional arists (Router) 
-
-def should_continue(state:AgentState) -> str:
+def should_continue(state: AgentState) -> str:
     last_message = state['messages'][-1]
+    
     if last_message.tool_calls:
-        return "Continue_To_Tools"
-    return "END"
+        return "continue_to_tools"
+    
+    return "end"
+    
 
-# STEP 5: We ensemble the graph
 
-print("--- Building the Agent Graph ---")
+    
+
+print("---[Grafo Asíncrono] Construyendo el grafo---")
 workflow = StateGraph(AgentState)
-
 workflow.add_node("call_model_node", call_model)
 workflow.add_node("call_tool_node", call_tool)
 workflow.set_entry_point("call_model_node")
-
 workflow.add_conditional_edges(
     "call_model_node",
     should_continue,
-    {
-        "END": END,
-        "Continue_To_Tools": "call_tool_node"
-    }
-
-)
+    {"end":END, "continue_to_tools": "call_tool_node"}
+    )
 workflow.add_edge("call_tool_node", "call_model_node")
 
-# Finally, we compile the graph and we exported it in order to main.py could import it
+# Compilamos el grafo
 app = workflow.compile()
-print("--- Agent compiled and ready to use ---")
+print("---[Grafo Asíncrono] Grafo compilado---")
+
+
 
 

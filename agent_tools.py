@@ -1,251 +1,212 @@
-# Starting importing necessary libraries
-from dotenv import load_dotenv
-import os
-import requests
-from bs4 import BeautifulSoup
-from langchain_tavily import TavilySearch
+import httpx
+import asyncio
+import os 
+from typing import List, Dict, Any, Optional, Union
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
-from typing import List, Dict, Any
+from langsmith import traceable
 
-from providers import base  # noqa: F401
-from providers import digikey_api, mouser_api, wurth_api
-
-# We started loading environment variables from a .env file
-load_dotenv()
-# Getting the Tavily API KEY and LangChain API KEY 
-
-class BuscadorComponentesArgs(BaseModel):
+# 1. Definimos Pydantic Model (Argumentos)
+class SearchToolArgs(BaseModel):
     query_tecnico: str = Field(
-        description=(
-            "Los términos técnicos y especificaciones clave a buscar. "
-            "NUNCA incluyas 'necesito', 'busca', 'quiero', 'dame', etc. "
-            "DEBE ser solo el query técnico."
-            "Ejemplo: 'MOSFET N-CH 60V 30A TO-220' o 'capacitor cerámico 0.1uF 25V X7R'"
+        description = (
+            "Términos técnicos y especificaciones claves a buscar"
+            "Solo debe ser el query técnico"
+            "Ejemplo: 'MOSFET N-CH 60V 30A TO-220"
         )
     )
 
-# STEP 1: DEFINE TOOL 1 (SEARCHER - AGENT 2)
 
-@tool(args_schema=BuscadorComponentesArgs)
-def search_component(query_tecnico: str):
+# 2. Búsqueda Asíncrona de las APIS
+
+client = httpx.AsyncClient(timeout=10.0)
+
+DIGIKEY_TOKEN_CACHE = {"token": None, "expiración": 0} # Variable global para no pedir el token en cada búsqueda
+
+async def get_digikey_token(client_id:str, client_secret: str) -> str:
     """
-    Busca páginas de producto de componentes electrónicos en distribuidores clave (DigiKey, Mouser) 
-    basado en especificaciones técnicas.
-
-    Usa esta herramienta cuando necesites encontrar un componente específico.
-    El 'query' DEBE ser una cadena de búsqueda técnica, NO una pregunta.
-    
-    Ejemplo de buen 'query': 'MOSFET N-CH 60V 30A TO-220'
-    Ejemplo de buen 'query': 'capacitor cerámico 10uF 25V X7R 0805'
-    Ejemplo de mal 'query': '¿Puedes buscarme un MOSFET?'
-    
-    Devuelve una lista de resultados de búsqueda, cada uno con una URL a la página 
-    del producto y un resumen (snippet).
+    Obtiene un Token de Acceso OAuth2 válido usando Client ID y Secret.
     """
+    token_url = "https://api.digikey.com/v1/oauth2/token"
 
-    print("Executing Search Component Tool, please wait...")
-    print(f"Query received: {query_tecnico}")
+    # Datos del formulario
+    data = {
+    "client_id": client_id,
+    "client_secret": client_secret,
+    "grant_type": "client_credentials"
+    }
 
-    optimized_query = query_tecnico
-    print(f"Optimized Query for Tavily: {optimized_query}")
-
-    # STEP 2. Creating the search tool (limitamos dominios a Digi-Key y Mouser)
-    search_tool = TavilySearch(
-        max_results=5,
-        search_depth="advanced",
-        include_domains=["digikey.com", "www.digikey.com", "digi-key.com", "mouser.com", "www.mouser.com"],
-    )
-    
-    # STEP 3. We execute the search
     try:
-        results = search_tool.invoke(optimized_query)
+        print("[Herramienta Asíncrona] Renovando Token de DigiKey...")
+        async with httpx.AsyncClient() as client:
+            response = await client.post(token_url, data = data)
+            response.raise_for_status()
+            token_data = response.json()
+            return token_data["access_token"]
+    except Exception as e:
+        print(f"Error obteniendo token de DigiKey: {e}")
+        return None 
 
-        if not results:
-            return "Results were not found for the specified query."
+@traceable
+async def search_digikey_api(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    "Función para la API de DigiKey"
+    client_id = os.getenv("DIGIKEY_CLIENT_ID")
+    client_secret = os.getenv("DIGIKEY_CLIENT_SECRET")
+
+    if not client_id or not client_secret:
+        return [{"Proveedor": "DigiKey", "Error": "Faltan credenciales en .env"}]
+    
+    # 1. Obtener token
+    access_token = await get_digikey_token(client_id, client_secret)
+
+    if not access_token:
+        return [{"Proveedor": "DigiKey", "Error": "Fallo de Autenticación (OAuth2)"}]
+    
+    # 2. Configurar la búsqueda
+    # Endpoint de búsqueda por palabra clave
+    search_url = "https://api.digikey.com/products/v4/search/keyword"
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "X-DIGIKEY-Client-ID": client_id,
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "Keywords": query,
+        "Limit": limit
+    }
+
+    try:
+        print(f"[Herramienta Asíncrona] Contactando con DigiKey para: {query}...")
+
+        # Llámada de búsqueda real
+        response = await client.post(search_url, json = payload, headers = headers)
+        response.raise_for_status()
+
+        data = response.json()
+
+        # Normalización de resultados
+        normalized_results = []
+        products = data.get("Products", [])
+
+        if not products:
+            return []
         
-        return results
-    except Exception as e:
-        return f"An error occurred with the search tool"
+        for prod in products:
+            price_str = "N/A"
+            if prod.get("ProductVariations"):
+                variations = prod["ProductVariations"][0]
+                if variations.get("StandardPricing"):
+                    price_str = str(variations["StandardPricing"][0].get("UnitPrice", "N/A"))
 
+            item = {
+                "Proveedor": "DigiKey",
+                "MPN": prod.get("ManufacturerProductNumber"),
+                "Fabricante": prod.get("Manufacturer", {}).get("Name"),
+                "Descripción": prod.get("ProductDescription"),
+                "Precio": price_str,
+                "Stock": prod.get("QuantityAvailable"),
+                "URL": prod.get("ProductUrl"),
+                "Datasheet": prod.get("DataSheetUrl")
+                }
+            normalized_results.append(item)
 
-# Nuevas herramientas específicas por distribuidor (búsqueda web con Tavily)
-@tool(args_schema=BuscadorComponentesArgs)
-def search_digikey(query_tecnico: str):
-    """
-    Busca componentes exclusivamente en DigiKey (búsqueda web).
-    """
-    print("Executing DigiKey Search Tool (web)...")
-    print(f"Query received: {query_tecnico}")
-    optimized_query = query_tecnico
-    print(f"Optimized Query for Tavily (DigiKey): {optimized_query}")
-
-    search_tool = TavilySearch(
-        max_results=5,
-        search_depth="advanced",
-        include_domains=["digikey.com", "www.digikey.com", "digi-key.com"],
-    )
-    try:
-        results = search_tool.invoke(optimized_query)
-        if not results:
-            return "No se encontraron resultados en DigiKey para el query especificado."
-        return results
-    except Exception as e:
-        return f"Ocurrió un error al buscar en DigiKey"
-
-
-@tool(args_schema=BuscadorComponentesArgs)
-def search_mouser(query_tecnico: str):
-    """
-    Busca componentes exclusivamente en Mouser (búsqueda web).
-    """
-    print("Executing Mouser Search Tool (web)...")
-    print(f"Query received: {query_tecnico}")
-    optimized_query = query_tecnico
-    print(f"Optimized Query for Tavily (Mouser): {optimized_query}")
-
-    search_tool = TavilySearch(
-        max_results=5,
-        search_depth="advanced",
-        include_domains=["mouser.com", "www.mouser.com"],
-    )
-    try:
-        results = search_tool.invoke(optimized_query)
-        if not results:
-            return "No se encontraron resultados en Mouser para el query especificado."
-        return results
-    except Exception as e:
-        return f"Ocurrió un error al buscar en Mouser"
-
-
-@tool(args_schema=BuscadorComponentesArgs)
-def search_wurth(query_tecnico: str):
-    """
-    Busca componentes exclusivamente en Würth Elektronik (búsqueda web).
-    """
-    print("Executing Würth Elektronik Search Tool (web)...")
-    print(f"Query received: {query_tecnico}")
-    optimized_query = query_tecnico
-    print(f"Optimized Query for Tavily (Würth): {optimized_query}")
-
-    search_tool = TavilySearch(
-        max_results=5,
-        search_depth="advanced",
-        include_domains=["we-online.com", "www.we-online.com", "wurth-elektronik.com", "www.wurth-elektronik.com"],
-    )
-    try:
-        results = search_tool.invoke(optimized_query)
-        if not results:
-            return "No se encontraron resultados en Würth Elektronik para el query especificado."
-        return results
-    except Exception as e:
-        return f"Ocurrió un error al buscar en Würth Elektronik"
-
-
-# Herramientas basadas en API oficiales (stubs con validación de credenciales)
-@tool(args_schema=BuscadorComponentesArgs)
-def search_digikey_api(query_tecnico: str) -> List[Dict[str, Any]]:
-    """
-    Busca usando la API oficial de Digi-Key (requiere OAuth2).
-    Variables esperadas en .env: DIGIKEY_CLIENT_ID, DIGIKEY_CLIENT_SECRET.
-    Devuelve resultados normalizados cuando esté implementado; por ahora devuelve placeholder si faltan credenciales.
-    """
-    print("Executing Digi-Key API Search Tool...")
-    return digikey_api.search_by_keyword(query_tecnico, limit=5)
-
-
-@tool(args_schema=BuscadorComponentesArgs)
-def search_mouser_api(query_tecnico: str) -> List[Dict[str, Any]]:
-    """
-    Busca usando la API oficial de Mouser.
-    Variable esperada en .env: MOUSER_API_KEY.
-    Devuelve resultados normalizados cuando esté implementado; por ahora devuelve placeholder si faltan credenciales.
-    """
-    print("Executing Mouser API Search Tool...")
-    return mouser_api.search_by_keyword(query_tecnico, limit=5)
-
-
-@tool(args_schema=BuscadorComponentesArgs)
-def search_wurth_api(query_tecnico: str) -> List[Dict[str, Any]]:
-    """
-    Placeholder de búsqueda vía API de Würth Elektronik.
-    Actualmente no hay API pública documentada; devuelve placeholder.
-    """
-    print("Executing Würth API Search Tool...")
-    return wurth_api.search_by_keyword(query_tecnico, limit=5)
-
-
-# The second tool we are going to use is the PDF Extraction
-class ExtractorPDFArgs(BaseModel):
-    product_url: str = Field(
-        description=(
-            "La URL exacta de la página del producto a analizar. "
-            "Esta URL debe ser el resultado de una búsqueda previa (ej. de 'search_component'). "
-            "Ej: 'https://www.digikey.com/es/products/detail/...' "
-        )
-    )
-
-# Now we proceed to define the second tool
-@tool(args_schema=ExtractorPDFArgs)
-def extract_datasheet_pdf(product_url: str) -> str:
-    """
-    Analiza el HTML de una URL de página de producto (de DigiKey o Mouser) 
-    para encontrar el enlace directo al PDF de la hoja de datos (datasheet).
-
-    **Regla de Uso Importante:** Úsala SÓLO cuando ya tengas una URL de producto (obtenida de 'search_component') 
-    y el usuario pida explícitamente el "datasheet" o la "hoja de datos" de ese producto.
+        return normalized_results
     
-    **NO LA USES para:**
-    - Buscar componentes (usa 'search_component').
-    - Buscar datasheets sin tener ya una URL de producto.
-    """
-    print(f"\n--- Executin Tool [PDF Extractor]...---")
-    print(f"URL Recibida:{product_url}")
+    except Exception as e:
+        print(f"Error real en API DigiKey: {e}")
+        return [{"Proveedor": "DigiKey", "Error":str(e)}]
+
+@traceable
+async def search_mouser_api(query: str, limit: int=5) -> List[Dict[str, Any]]:
+    """Función para la búsqueda de componentes con la API de Mouser"""
+    api_key = os.getenv("MOUSER_API_KEY")
+    if not api_key:
+        return [{"Proveedor": "Mouser", "Error": "Falta API KEY en .env"}]
+    
+    # 1. Búsqueda por Keyword
+    url = f"https://api.mouser.com/api/v1/search/keyword?apiKey={api_key}"
+
+    # 2. Estructura para documentación de Mouser
+    payload = {
+        "SearchByKeyowrdRequest": {
+            "keyword": query,
+            "records": limit,
+            "startingRecord": 0,
+            "searchOptions": None,
+            "searchWithYourSignUpLanguage": "Spanish"
+        }
+    }
 
     try:
-        # STEP 1. Downloading the page
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'
-            }
-        page = requests.get(product_url, headers = headers, timeout=10)
+        print(f"[Herramienta Asíncrona] Contactando con Mouser para: {query}...")
 
-        if page.status_code != 200:
-            return f"Error: Unable to access the page. Status code: {page.status_code}"
+        # Llamada a HTTP Asíncrona
+        response = await client.post(url, json = payload)
+        response.raise_for_status() # Lanza error si es 404, 500...
+
+        data = response.json()
+
+        # 4. Normalización (Convertir JSON complejo de Mouser a mi formato simple)
+        normalized_results = []
+
+        # Navegamos por la respuesta de Mouser
+        search_results = data.get("SearchResults", {})
+        if not search_results:
+            return []
+        parts = search_results.get("Parts", [])
+        if not parts:
+            return []
+
+
+        if not parts:
+            return []
         
-        # STEP 2. Analyzing the HTML
-        soup = BeautifulSoup(page.content, 'html.parser')
+        for part in parts:
+            item = {
+                "Proveedor": "Mouser",
+                "MPN": part.get("ManufacturerPartNumber"),
+                "Fabricante": part.get("Manufacturer"),
+                "Descripción": part.get("Description"),
+                "Precio": part.get("PriceBreaks", [{}])[0].get("Price"), #Precio 1 unidad aprox
+                "Stock": part.get("FactoryStock"),
+                "URL": part.get("ProductDetailUrl"),
+                "Datasheet": part.get("DataSheetUrl")
+                }
+            
+            normalized_results.append(item)
 
-        # STEP 3. Extraction Logic
-        pdf_link = None
-        for link in soup.find_all('a', href = True):
-            href = link['href']
-            link_text = link.get_text().lower().strip()
-
-            is_pdf = href.lower().endswith('.pdf')
-            # Text must be specific
-            is_datasheet = 'datasheet' in link_text or 'hoja de datos' in link_text
-
-            if is_pdf and is_datasheet:
-                pdf_link = href
-                if pdf_link.startswith('/'):
-                    from urllib.parse import urlparse
-                    base_url = urlparse(product_url)
-                    pdf_link = f"{base_url.scheme}://{base_url.netloc}{pdf_link}"
-                print(f"PDF Link found: {pdf_link}")
-                break
-        
-        if pdf_link:
-            return f"Datasheet found: {pdf_link}"
-        else:
-            return "Datasheet PDF link not found on the product page."
-    except Exception as e:
-        return f"An error occurred when trying to extract the datasheet: {e}"
+        return normalized_results
     
-# Tool list
-tool_list = [
-    search_component,
-    search_digikey_api,
-    search_mouser_api,
-    search_wurth_api,
-    extract_datasheet_pdf,
-]
+    except Exception as e:
+        print(f"Error real en API Mouser: {e}")
+        return [{"Proveedor": "Mouser", "Error": str(e)}]
+    
+
+@tool(args_schema=SearchToolArgs)
+@traceable
+async def search_parallel_apis(query_tecnico:str) -> Union[List[Dict[str, Any]], str]:
+    """
+    Búsqueda de componentes simultánea haciendo uso de todas las APIS
+    Esta herramienta se utiliza como método de búsqueda principal
+    """
+
+    print(f"\n ---[Herramienta Asíncrona] Ejecutando Búsqueda Paralela en APIs---")
+    tasks = [search_digikey_api(query_tecnico), search_mouser_api(query_tecnico)]
+    results_list_of_lists = await asyncio.gather(*tasks, return_exceptions=True)
+
+    all_results = []
+    for item in results_list_of_lists:
+        if isinstance(item, list):
+            all_results.extend(item)
+        elif isinstance(item, Exception):
+            all_results.append({"Proveedor":"Desconocido", "Error": f"Tarea errada: {item}"})
+
+    print(f"---[Herramienta Asíncrona] Búsqueda Paralela Completada---")
+    if not all_results:
+        return "No se encontraron resultados"
+    
+    return all_results
+
+tool_list = [search_parallel_apis]
